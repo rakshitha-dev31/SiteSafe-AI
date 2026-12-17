@@ -1,21 +1,21 @@
 # SiteSafe AI
 
-Proactive pre-task construction safety intelligence built on Databricks, MLflow, and Unity Catalog.
+Proactive pre-task construction safety intelligence built on Databricks, Delta Lake / Unity Catalog, and MLflow.
 
-SiteSafe AI transitions risk scoring from a post-incident reactive model to a **pre-task planning tool** that estimates fatality probability using only attributes available before work begins—preventing post-incident feature leakage and supporting real-time supervisor review.
+SiteSafe AI helps site engineers and safety reviewers evaluate pre-work risk using planning attributes (avoiding post-incident feature leakage), retrieve grounded guidance from OSHA incident reports (2015–2017) and OSHA **29 CFR Part 1926** regulations, and log pre-task checks for traceability.
 
 ## Key Capabilities
 
-* **Pre-Task-Only Severity Model (`v2`)**: Trained exclusively on pre-work planning attributes (such as `fall_ht`, `building_stories`, `event_type_2`, `task_assigned_2`, `environmental_factor`, and `construction_end_use`), excluding post-incident injury and outcome fields.
-* **Resilient Preprocessing Pipeline**: Uses `SimpleImputer` (median for numeric fields, most-frequent for categorical fields) and `OneHotEncoder(handle_unknown="ignore")` to handle missing planning fields and unseen categories during inference.
-* **Calibrated Probability Scoring & Risk Bands**: Uses `.predict_proba()` to compute continuous fatality probability and maps scores into `LOW`, `MODERATE`, and `HIGH` risk bands with supervisor sign-off flags via `pre_task_risk_check()`.
-* **Unity Catalog Delta Audit Logging**: Persists every pre-task safety check to `workspace.default.sitesafe_pretask_logs` using an explicit `StructType` schema so runs with or without generated safety briefs write cleanly.
-* **Extensible RAG & Safety Brief Hooks**: `pre_task_risk_check()` accepts optional `rag_retriever_fn` (e.g., OSHA / 29 CFR Part 1926 lookup) and `brief_generator_fn` callables without requiring them for core risk scoring.
+* **Pre-Task-Only Severity Model (`v2_pretask_only`)**: Trained on pre-work planning attributes (such as `fall_ht`, `building_stories`, `event_type_2`, `task_assigned_2`, `environmental_factor`, and `construction_end_use`) rather than post-incident injury fields.
+* **Resilient Preprocessing Pipeline**: Uses `SimpleImputer` (median for numeric fields, most-frequent for categorical fields) and `OneHotEncoder(handle_unknown="ignore")` to handle missing planning values and unseen categories during inference.
+* **Calibrated Probability Scoring & Risk Bands**: Uses `.predict_proba()` in `score_pretask_severity()` and maps probabilities into `LOW`, `MODERATE`, and `HIGH` risk bands with supervisor sign-off flags in `pre_task_risk_check()`.
+* **Unity Catalog Delta Audit Logging**: Persists pre-task risk checks to `workspace.default.sitesafe_pretask_logs` via `log_pretask_audit()` with an explicit `StructType` schema so runs with or without generated safety briefs write reliably.
+* **Grounded RAG Assistant & 12-Question Evaluation**: Chunks OSHA incident narratives and 29 CFR Part 1926 excerpts with incident IDs and section metadata, enforces inline citations and abstention when facts are missing from the knowledge base, and evaluates 10 starter questions plus 2 unanswerable test questions.
 
 ## Model Overview (`v2_pretask_only`)
 
 * **MLflow Run ID**: `eccd5015f75e4db99236caf212f49a0e`
-* **Algorithm**: `RandomForestClassifier` inside a scikit-learn `Pipeline` (`ColumnTransformer` + classifier)
+* **Algorithm**: `RandomForestClassifier` within a scikit-learn `Pipeline` (`ColumnTransformer` + classifier)
 * **Test Metrics**:
   * **ROC AUC**: `0.6389`
   * **Brier Score**: `0.2327`
@@ -24,23 +24,24 @@ SiteSafe AI transitions risk scoring from a post-incident reactive model to a **
   * **F1 Score (Fatal)**: `0.6719`
   * **Accuracy**: `0.5922`
 
-> **Note on Interpreting v2 Metrics**: Dropping post-incident injury fields lowers historical discrimination compared to post-event models, while providing a realistic pre-work baseline probability (`47.96%` on an elevated sample task with an 18 ft fall height across 3 stories) for early risk triage.
+## Suggested Notebook Structure
 
-## Core Workflow
-
-1. **Train & Log v2 Model**: Load `workspace.default.osha_construction_clean`, keep only pre-task planning features, fit the preprocessing + Random Forest pipeline, and log metrics, parameters, signature, and model artifacts to MLflow (`pretask_severity_model_v2`).
-2. **Score Pre-Task Risk (`pre_task_risk_check`)**:
-   * `prob >= 0.45` $\rightarrow$ `HIGH` (`requires_supervisor_signoff = True`)
-   * `0.25 <= prob < 0.45` $\rightarrow$ `MODERATE` (`requires_supervisor_signoff = True`)
-   * `prob < 0.25` $\rightarrow$ `LOW` (`requires_supervisor_signoff = False`)
-3. **Log Audit Trail (`log_pretask_audit`)**: Append `audit_id`, UTC timestamp, `model_version`, `mlflow_run_id`, `fatality_probability`, `risk_band`, `requires_supervisor_signoff`, serialized `task_context_json`, `regulations_json`, and `safety_brief` to `workspace.default.sitesafe_pretask_logs`.
+* **Pre-Task Model, Risk Check & Audit Logging Notebook**:
+  1. Loads `workspace.default.osha_construction_clean` and enforces pre-task feature selection (blocking post-incident leakage columns).
+  2. Trains and logs `pretask_severity_model_v2` to MLflow (`eccd5015f75e4db99236caf212f49a0e`).
+  3. Runs `score_pretask_severity()`, `get_risk_band()`, `pre_task_risk_check()`, and `log_pretask_audit()` into `workspace.default.sitesafe_pretask_logs`.
+* **RAG Assistant & 12-Question Evaluation Notebook (Days 3–4)**:
+  1. Chunks OSHA incident narratives and 29 CFR Part 1926 subparts while retaining incident IDs and CFR section numbers in metadata.
+  2. Indexes chunks for retrieval and runs `answer_safety_question()` with citation and abstention rules.
+  3. Runs the 12-question evaluation set (`Q01`–`Q10` starter questions + `Q11`–`Q12` unanswerable questions) and exports the review sheet for scoring retrieval accuracy and groundedness.
 
 ## Unity Catalog & MLflow Artifacts
 
-* **Source Table**: `workspace.default.osha_construction_clean`
-* **Audit Log Table**: `workspace.default.sitesafe_pretask_logs`
-* **Logged MLflow Run**: `eccd5015f75e4db99236caf212f49a0e` (`pretask_severity_model_v2`)
+* **Cleaned Incident Table**: `workspace.default.osha_construction_clean`
+* **Pre-Task Audit Log Table**: `workspace.default.sitesafe_pretask_logs`
+* **Logged MLflow Run**: `eccd5015f75e4db99236caf212f49a0e`
 
-## Future Extensions
+## Limitations & Important Notes
 
-* Plug in an OSHA / `29 CFR Part 1926` RAG retriever (`rag_retriever_fn`) and LLM safety brief generator (`brief_generator_fn`) inside `pre_task_risk_check()` to populate `regulations_json` and `safety_brief` automatically.
+* **Decision-Support Prototype**: SiteSafe AI is a decision-support prototype and does not replace a qualified safety professional or formal job hazard review.
+* **Jurisdictional Scope**: Incident and regulatory sources are US-based (OSHA / 29 CFR Part 1926) and would need adaptation for local frameworks such as India's BOCW Act and relevant IS codes.
